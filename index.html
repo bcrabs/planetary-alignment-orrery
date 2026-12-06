@@ -1,0 +1,1160 @@
+<!DOCTYPE html>
+<!--
+  Planetary Alignment Orrery
+  Version 0.1.0-alpha
+
+  Copyright 2026 Brandon Crabtree (https://github.com/bcrabs)
+  SPDX-License-Identifier: Apache-2.0
+  Licensed under the Apache License, Version 2.0. See LICENSE and NOTICE.
+
+  A hand-gesture-controlled 3D view of real heliocentric planet positions across time.
+
+  Libraries (all pinned, loaded from jsDelivr with Subresource Integrity):
+    three@0.128.0, OrbitControls (three@0.128.0), astronomy-engine@2.1.19,
+    @mediapipe/hands@0.4.1675469240
+  The MediaPipe script loads only after the viewer turns hand control on.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="author" content="Brandon Crabtree">
+<meta name="description" content="A 3D solar system you can run through time with your hands. Real planet positions, alignment detection, webcam hand tracking.">
+<title>Planetary Alignment Orrery</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Saira+Condensed:wght@500;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  /* Layout: full-bleed 3D scene. Instrument readouts pinned to the corners
+     (status top-left, camera top-right) and a time ribbon along the bottom. */
+  --void: #04060c;
+  --panel: rgba(9, 13, 23, 0.76);
+  --rule: rgba(150, 178, 220, 0.22);
+  --ink: #e7edf6;
+  --dim: #8f9cb3;
+  --sun: #ffb54a;
+  --beam: #86ecff;
+  --alert: #ff8f78;
+  --f-label: "Saira Condensed", "Arial Narrow", system-ui, sans-serif;
+  --f-read: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; background: var(--void); color: var(--ink); overflow: hidden; }
+body { font-family: var(--f-read); font-size: 13px; line-height: 1.4; -webkit-text-size-adjust: 100%; }
+#app { position: relative; width: 100%; height: 100%; overflow: hidden; user-select: none; -webkit-user-select: none; }
+#scene { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+
+/* Planet labels, reticle and hand cursor are HTML laid over the canvas */
+#labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.plabel { position: absolute; left: 0; top: 0; line-height: 16px; font-family: var(--f-label); font-weight: 500; font-size: 13px;
+  letter-spacing: 0.09em; text-transform: uppercase; color: var(--dim); white-space: nowrap;
+  text-shadow: 0 0 6px #000, 0 0 2px #000; will-change: transform; }
+.plabel.aligned { color: var(--beam); }
+.plabel.hot { color: var(--ink); }
+#reticle { position: absolute; left: 0; top: 0; border: 1px solid var(--ink); border-radius: 50%; pointer-events: none; opacity: 0.85; }
+#reticle.grab { border-color: var(--sun); border-width: 2px; }
+#cursor { position: absolute; left: 0; top: 0; width: 30px; height: 30px; margin: -15px 0 0 -15px; border: 2px solid var(--beam);
+  border-radius: 50%; pointer-events: none; box-shadow: 0 0 12px rgba(134, 236, 255, 0.5); transition: width .08s, height .08s, margin .08s, background-color .08s; }
+#cursor.grab { width: 16px; height: 16px; margin: -8px 0 0 -8px; background: var(--sun); border-color: var(--sun); box-shadow: 0 0 14px rgba(255, 181, 74, 0.7); }
+#handLayer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+
+.panel { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+.eyebrow { margin: 0; font-family: var(--f-label); font-weight: 600; font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--dim); }
+
+#hud { position: absolute; left: 16px; top: 16px; width: min(300px, calc(100% - 172px)); padding: 12px 14px; display: flex; flex-direction: column; gap: 3px; }
+#hud p { margin: 0; }
+#hud .eyebrow + * { margin-bottom: 7px; }
+#date { font-size: 26px; font-weight: 500; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; line-height: 1.1; }
+#rate { color: var(--sun); font-variant-numeric: tabular-nums; }
+#alignList { list-style: none; margin: 0 0 7px; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+#alignList li { padding-left: 9px; border-left: 2px solid var(--beam); color: var(--ink); overflow-wrap: anywhere; }
+#alignList li.none { border-left-color: var(--rule); color: var(--dim); }
+#alignList small { display: block; color: var(--dim); font-size: 11px; }
+#gesture { overflow-wrap: anywhere; }
+#hint { color: var(--dim); font-size: 11px; border-top: 1px solid var(--rule); padding-top: 7px; }
+
+#cam { position: absolute; right: 16px; top: 16px; width: 208px; overflow: hidden; }
+#camFrame { position: relative; aspect-ratio: 4 / 3; background: #000; }
+#video, #camOverlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+#camFrame.nomirror #video, #camFrame.nomirror #camOverlay { transform: none; }
+#camSelect { display: block; width: calc(100% - 12px); margin: 6px 6px 0; padding: 5px 4px; font: inherit; font-size: 11px; color: var(--ink);
+  background: rgba(150, 178, 220, 0.1); border: 1px solid var(--rule); border-radius: 4px; }
+#camSelect:focus-visible { outline: 2px solid var(--sun); outline-offset: 2px; }
+#camIssue { margin: 6px 6px 0; color: var(--alert); font-size: 11px; }
+#camBtns { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; }
+#camBtns button { flex: 1 1 auto; padding: 5px 6px; font-size: 11px; }
+#trackBtn { flex-basis: 100%; border-color: var(--sun); color: var(--sun); }
+#trackBtn.on { background: var(--sun); color: #1a1205; }
+#camOff { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+#camNote { margin: 0; color: var(--dim); font-size: 11px; }
+#camNote.err { color: var(--alert); }
+button { font: inherit; color: var(--ink); background: rgba(150, 178, 220, 0.1); border: 1px solid var(--rule); border-radius: 4px;
+  padding: 8px 10px; cursor: pointer; touch-action: manipulation; }
+button:hover { background: rgba(150, 178, 220, 0.2); }
+button:disabled { opacity: 0.5; cursor: default; }
+button:focus-visible, #ribbon:focus-visible, #scene:focus-visible { outline: 2px solid var(--sun); outline-offset: 2px; }
+#camBtn { border-color: var(--sun); color: var(--sun); font-family: var(--f-label); font-weight: 600; font-size: 14px; letter-spacing: 0.08em; text-transform: uppercase; }
+
+#toasts { position: absolute; left: 50%; bottom: 92px; transform: translateX(-50%); width: min(440px, calc(100% - 32px));
+  display: flex; flex-direction: column; gap: 6px; align-items: center; pointer-events: none; }
+.toast { padding: 7px 12px; border-color: rgba(134, 236, 255, 0.5); color: var(--ink); text-align: center; font-size: 12px;
+  box-shadow: 0 0 18px rgba(134, 236, 255, 0.18); animation: toast 4.6s ease forwards; }
+.toast b { font-family: var(--f-label); font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: var(--beam); margin-right: 6px; }
+@keyframes toast { 0% { opacity: 0; transform: translateY(6px); } 6%, 82% { opacity: 1; transform: none; } 100% { opacity: 0; } }
+
+#timebar { position: absolute; left: 16px; right: 16px; bottom: 16px; padding: 8px; display: flex; gap: 8px; align-items: stretch; }
+#timebar .btns { display: flex; gap: 6px; }
+#timebar button { min-width: 40px; min-height: 40px; display: grid; place-items: center; padding: 0 10px; }
+#timebar svg { width: 16px; height: 16px; fill: currentColor; display: block; }
+#btnToday { font-family: var(--f-label); font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; }
+#ribbon { flex: 1 1 200px; min-width: 0; height: 40px; border-radius: 4px; background: rgba(150, 178, 220, 0.06); cursor: ew-resize; touch-action: none; display: block; }
+
+#fatal { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; background: var(--void); }
+#fatal p { max-width: 46ch; margin: 0; color: var(--alert); text-align: center; }
+
+@media (max-width: 560px) {
+  #hud { left: 12px; top: 12px; width: calc(100% - 152px); padding: 9px 10px; font-size: 12px; }
+  #date { font-size: 20px; }
+  #cam { right: 12px; top: 12px; width: 120px; }
+  #camOff { padding: 8px; }
+  #camBtn { font-size: 12px; padding: 6px; }
+  #timebar { left: 12px; right: 12px; bottom: 12px; flex-wrap: wrap; }
+  #ribbon { flex-basis: 100%; order: -1; }
+  #timebar .btns { flex: 1; }
+  #timebar .btns button { flex: 1; }
+  #toasts { bottom: 128px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast { animation-name: toast-still; }
+  #cursor { transition: none; }
+}
+@keyframes toast-still { 0%, 90% { opacity: 1; } 100% { opacity: 0; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <canvas id="scene" tabindex="0" aria-label="3D solar system. Drag a planet along its orbit to change the date."></canvas>
+  <div id="labels"><div id="reticle" hidden></div></div>
+
+  <section id="hud" class="panel" aria-label="Simulation status">
+    <p class="eyebrow">Simulated date, UTC</p>
+    <p id="date">0000-00-00</p>
+    <p id="rate">0 days/s</p>
+    <p class="eyebrow">Alignments</p>
+    <ul id="alignList" aria-live="off"><li class="none">None within 15°</li></ul>
+    <p class="eyebrow">Gesture</p>
+    <p id="gesture">Camera off | Mouse and touch controls</p>
+    <p id="hint"></p>
+  </section>
+
+  <aside id="cam" class="panel" aria-label="Hand control camera">
+    <div id="camView" hidden>
+      <div id="camFrame">
+        <video id="video" playsinline muted></video>
+        <canvas id="camOverlay" width="320" height="240"></canvas>
+      </div>
+      <select id="camSelect" aria-label="Camera" hidden></select>
+      <p id="camIssue" hidden></p>
+      <div id="camBtns">
+        <button id="trackBtn" type="button" aria-pressed="false">Start tracking</button>
+        <button id="flipBtn" type="button" title="Use this if the on-screen hand is on the wrong side (F)">Flip</button>
+        <button id="camStop" type="button">Off</button>
+      </div>
+    </div>
+    <div id="camOff">
+      <button id="camBtn" type="button">Turn on hand control</button>
+      <p id="camNote">Uses your webcam. Video is processed in this browser and is not uploaded.</p>
+    </div>
+  </aside>
+
+  <div id="toasts" role="status" aria-live="polite"></div>
+
+  <footer id="timebar" class="panel">
+    <div class="btns">
+      <button id="btnSlower" type="button" aria-label="Slower, then reverse"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10L1 8zM15 3v10L8 8z"/></svg></button>
+      <button id="btnPlay" type="button" aria-label="Pause time"><svg viewBox="0 0 16 16" aria-hidden="true"><path id="playIcon" d="M3 2h4v12H3zM9 2h4v12H9z"/></svg></button>
+      <button id="btnFaster" type="button" aria-label="Faster forward"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3v10l7-5zM8 3v10l7-5z"/></svg></button>
+      <button id="btnToday" type="button">Today</button>
+    </div>
+    <canvas id="ribbon" tabindex="0" role="slider" aria-label="Time ribbon. Drag, or use the arrow keys, to change the date." aria-valuetext=""></canvas>
+  </footer>
+
+  <canvas id="handLayer" aria-hidden="true"></canvas>
+  <div id="cursor" hidden></div>
+  <div id="fatal" hidden><p id="fatalMsg"></p></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js" integrity="sha384-CI3ELBVUz9XQO+97x6nwMDPosPR5XvsxW2ua7N1Xeygeh1IxtgqtCkGfQY9WWdHu" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js" integrity="sha384-wagZhIFgY4hD+7awjQjR4e2E294y6J2HSnd8eTNc15ZubTeQeVRZwhQJ+W6hnBsf" crossorigin="anonymous"></script>
+<!-- astronomy.min.js in this package is a CommonJS build and throws "exports is not defined" in a browser; the browser build is astronomy.browser.min.js -->
+<script src="https://cdn.jsdelivr.net/npm/astronomy-engine@2.1.19/astronomy.browser.min.js" integrity="sha384-LTVHvxfbG3XHla4Lu0C0s9U18B2sBOuzJIeOoVHm2t05SOOORvMbBMEVjXrGau9g" crossorigin="anonymous"></script>
+<script>
+(function () {
+'use strict';
+
+var $ = function (id) { return document.getElementById(id); };
+function fatal(msg) { $('fatalMsg').textContent = msg; $('fatal').hidden = false; }
+
+if (!window.THREE || !THREE.OrbitControls || !window.Astronomy) {
+  fatal('A required library did not load (Three.js, OrbitControls or Astronomy Engine). Check the network connection and the browser console, then reload.');
+  return;
+}
+
+/*CORE-BEGIN*/
+// ---------------------------------------------------------------------------
+// Astronomy core. Pure functions over Astronomy Engine; no DOM, no Three.js.
+// ---------------------------------------------------------------------------
+var AE = window.Astronomy;
+var DAY_MS = 86400000;
+var ALIGN_TOLERANCE_DEG = 15;   // a group counts when its spread is below this
+var ALIGN_MIN_PLANETS = 3;
+
+var PLANETS = [
+  { name: 'Mercury', color: 0xa8a29a, size: 0.34 },
+  { name: 'Venus',   color: 0xe6c88a, size: 0.58 },
+  { name: 'Earth',   color: 0x4f8fe8, size: 0.62 },
+  { name: 'Mars',    color: 0xd9643a, size: 0.44 },
+  { name: 'Jupiter', color: 0xd8b48a, size: 1.2 },
+  { name: 'Saturn',  color: 0xe3cf9c, size: 1.0 }
+];
+PLANETS.forEach(function (p) { p.period = AE.PlanetOrbitalPeriod(p.name); });   // sidereal period, days
+
+// HelioVector returns J2000 equatorial axes. Rotating into J2000 ecliptic axes
+// puts every orbit close to one plane, and atan2(y, x) is then the heliocentric
+// ecliptic longitude.
+var ROT_EQJ_ECL = AE.Rotation_EQJ_ECL();
+function helioEcl(name, when) { return AE.RotateVector(ROT_EQJ_ECL, AE.HelioVector(name, when)); }   // AU
+function lonDeg(v) { var a = Math.atan2(v.y, v.x) * 180 / Math.PI; return a < 0 ? a + 360 : a; }
+function lonAt(name, ms) { return lonDeg(helioEcl(name, new Date(ms))); }
+function wrap180(d) { return ((d + 180) % 360 + 360) % 360 - 180; }                // [-180, 180)
+
+// Inverse orbit look-up: the date nearest to fromMs at which the planet's
+// heliocentric longitude equals targetDeg. Secant iteration; the first step
+// uses the mean motion, later steps use the rate measured on the last step.
+function solveDateForLongitude(planet, targetDeg, fromMs) {
+  var mean = 360 / planet.period;                         // degrees per day
+  var t = fromMs;
+  var d = wrap180(targetDeg - lonAt(planet.name, t));
+  var rate = mean;
+  for (var i = 0; i < 12 && Math.abs(d) > 1e-3; i++) {
+    var stepDays = d / rate;
+    t += stepDays * DAY_MS;
+    var d2 = wrap180(targetDeg - lonAt(planet.name, t));
+    var measured = (d - d2) / stepDays;
+    if (isFinite(measured)) rate = Math.min(mean * 2.5, Math.max(mean * 0.4, measured));
+    d = d2;
+  }
+  return t;
+}
+
+// Alignment detection. Planets are aligned when they sit along one straight
+// line through the Sun, on the same side or on opposite sides, so longitudes
+// are compared modulo 180 degrees. Returns each maximal group of 3 or more
+// planets whose spread about that line is under tolDeg.
+function findAlignments(lons, tolDeg) {
+  var n = lons.length, i, j, groups = [], seen = {};
+  var m = lons.map(function (l) { return ((l % 180) + 180) % 180; });
+  for (i = 0; i < n; i++) {
+    var members = [], spread = 0, sum = 0, mask = 0;
+    for (j = 0; j < n; j++) {
+      var fwd = ((m[j] - m[i]) % 180 + 180) % 180;
+      if (fwd < tolDeg) { members.push(j); mask |= 1 << j; sum += fwd; if (fwd > spread) spread = fwd; }
+    }
+    if (members.length >= ALIGN_MIN_PLANETS && !seen[mask]) {
+      seen[mask] = true;
+      var axis = (m[i] + sum / members.length) % 180;
+      var sides = members.map(function (k) { return Math.abs(wrap180(lons[k] - axis)) < 90 ? 1 : -1; });
+      var sameSide = sides.every(function (s) { return s === sides[0]; });
+      groups.push({ members: members, mask: mask, spread: spread, axis: axis, sameSide: sameSide });
+    }
+  }
+  // keep only maximal groups (drop any that is a strict subset of another)
+  return groups.filter(function (g) {
+    return !groups.some(function (h) { return h !== g && (g.mask & h.mask) === g.mask && h.mask !== g.mask; });
+  });
+}
+/*CORE-END*/
+
+// ---------------------------------------------------------------------------
+// Master time state. Every planet position derives from currentDate.
+// ---------------------------------------------------------------------------
+var MIN_MS = Date.UTC(1600, 0, 1), MAX_MS = Date.UTC(2500, 0, 1);
+var currentDate = new Date();
+function setDateMs(ms) {
+  ms = Math.min(MAX_MS, Math.max(MIN_MS, ms));
+  if (ms !== currentDate.getTime()) currentDate = new Date(ms);
+}
+
+var RATE_LADDER = [-365, -120, -30, -5, -1, 1, 5, 30, 120, 365];   // days per second
+var rateIndex = 6;
+var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+var playing = !reduceMotion;
+var gestureRate = 0;        // days per second, from a pinch-and-hold on empty space
+var wheelPending = 0;       // days still to apply from mouse wheel input
+var shownRate = 0;          // smoothed effective rate for the HUD
+
+// ---------------------------------------------------------------------------
+// Scene
+// ---------------------------------------------------------------------------
+var app = $('app'), canvas = $('scene');
+var renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, powerPreference: 'high-performance' });
+} catch (err) {
+  fatal('WebGL is not available in this browser, so the 3D scene cannot be drawn.');
+  return;
+}
+renderer.setClearColor(0x04060c, 1);
+var scene = new THREE.Scene();
+var FOV = 50;
+var camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 6000);
+var W = 1, H = 1;
+
+// AU to scene units. Square-root compression keeps Mercury clear of the Sun
+// and Saturn on screen while preserving every planet's true direction.
+var R0 = 10;
+function toScene(v, out) {
+  var r = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+  var k = R0 * Math.sqrt(r) / r;
+  return out.set(v.x * k, v.z * k, -v.y * k);            // ecliptic plane = scene XZ plane
+}
+
+function glowTexture(stops) {
+  var c = document.createElement('canvas'); c.width = c.height = 128;
+  var g = c.getContext('2d'), grd = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  stops.forEach(function (s) { grd.addColorStop(s[0], s[1]); });
+  g.fillStyle = grd; g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+function bandTexture(colors) {
+  var c = document.createElement('canvas'); c.width = 4; c.height = 64;
+  var g = c.getContext('2d');
+  for (var y = 0; y < 64; y++) { g.fillStyle = colors[Math.floor(y / 64 * colors.length)]; g.fillRect(0, y, 4, 1); }
+  return new THREE.CanvasTexture(c);
+}
+
+// Stars
+(function () {
+  var N = 2600, pos = new Float32Array(N * 3), col = new Float32Array(N * 3);
+  for (var i = 0; i < N; i++) {
+    var u = Math.random() * 2 - 1, th = Math.random() * Math.PI * 2, r = 1500 + Math.random() * 900, s = Math.sqrt(1 - u * u);
+    pos[i * 3] = r * s * Math.cos(th); pos[i * 3 + 1] = r * u; pos[i * 3 + 2] = r * s * Math.sin(th);
+    var b = 0.3 + 0.7 * Math.pow(Math.random(), 2.2), warm = Math.random();
+    col[i * 3] = b * (0.85 + 0.15 * warm); col[i * 3 + 1] = b * 0.9; col[i * 3 + 2] = b * (1 - 0.2 * warm);
+  }
+  var g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ size: 1.7, sizeAttenuation: false, vertexColors: true })));
+})();
+
+// Sun
+var sun = new THREE.Mesh(new THREE.SphereGeometry(2.3, 40, 20), new THREE.MeshBasicMaterial({ color: 0xffc655 }));
+scene.add(sun);
+var sunGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: glowTexture([[0, 'rgba(255,236,170,1)'], [0.18, 'rgba(255,190,80,0.85)'], [0.45, 'rgba(255,120,30,0.22)'], [1, 'rgba(255,90,0,0)']]),
+  blending: THREE.AdditiveBlending, depthWrite: false, transparent: true
+}));
+sunGlow.scale.set(15, 15, 1);
+scene.add(sunGlow);
+scene.add(new THREE.PointLight(0xfff1d6, 1.25, 0, 0));
+scene.add(new THREE.AmbientLight(0x4a5a78, 0.45));
+
+// Planets, labels, orbit paths
+var labelsEl = $('labels');
+var tmpV = new THREE.Vector3();
+PLANETS.forEach(function (p) {
+  var mat = new THREE.MeshStandardMaterial({ color: p.color, roughness: 0.85, metalness: 0, emissive: p.color, emissiveIntensity: 0.06 });
+  if (p.name === 'Jupiter') { mat.color.set(0xffffff); mat.map = bandTexture(['#b79b7c', '#e3cba6', '#c7936a', '#ecd9b8', '#b98862', '#e3cba6', '#cfa27a', '#ecd9b8', '#b79b7c']); }
+  if (p.name === 'Saturn') { mat.color.set(0xffffff); mat.map = bandTexture(['#cdb98a', '#e8d8a8', '#d9c592', '#efe2b8', '#d9c592', '#e8d8a8', '#cdb98a']); }
+  p.mesh = new THREE.Mesh(new THREE.SphereGeometry(p.size, 32, 16), mat);
+  if (p.name === 'Saturn') {
+    var ring = new THREE.Mesh(new THREE.RingGeometry(p.size * 1.45, p.size * 2.15, 64),
+      new THREE.MeshBasicMaterial({ color: 0xcbb98c, side: THREE.DoubleSide, transparent: true, opacity: 0.5, depthWrite: false }));
+    ring.rotation.x = -Math.PI / 2 + 26.7 * Math.PI / 180;
+    p.mesh.add(ring);
+  }
+  scene.add(p.mesh);
+
+  // Orbit path: the planet's real position sampled across one sidereal period
+  var pts = [], N = 256, t0 = currentDate.getTime();
+  for (var i = 0; i < N; i++) pts.push(toScene(helioEcl(p.name, new Date(t0 + i / N * p.period * DAY_MS)), new THREE.Vector3()));
+  scene.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({ color: p.color, transparent: true, opacity: 0.38, depthWrite: false })));
+
+  p.label = document.createElement('div');
+  p.label.className = 'plabel';
+  p.label.textContent = p.name;
+  labelsEl.appendChild(p.label);
+  p.lon = 0; p.sx = 0; p.sy = 0; p.sr = 0; p.onScreen = false; p.aligned = false;
+});
+
+// Alignment beams: one from the Sun to each aligned planet
+var beamGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);
+var beamCoreMat = new THREE.MeshBasicMaterial({ color: 0xe8fbff, blending: THREE.AdditiveBlending, transparent: true, opacity: 0.95, depthWrite: false });
+var beamGlowMat = new THREE.MeshBasicMaterial({ color: 0x4fd8ff, blending: THREE.AdditiveBlending, transparent: true, opacity: 0.28, depthWrite: false, side: THREE.DoubleSide });
+var Y_AXIS = new THREE.Vector3(0, 1, 0);
+PLANETS.forEach(function (p) {
+  p.beam = new THREE.Group();
+  var core = new THREE.Mesh(beamGeo, beamCoreMat); core.scale.set(0.05, 1, 0.05);
+  var glow = new THREE.Mesh(beamGeo, beamGlowMat); glow.scale.set(0.26, 1, 0.26);
+  p.beam.add(core); p.beam.add(glow);
+  p.beam.visible = false;
+  scene.add(p.beam);
+});
+
+// ---------------------------------------------------------------------------
+// Positions and alignments, recomputed whenever currentDate changes
+// ---------------------------------------------------------------------------
+var lastPosMs = NaN, alignments = [], lons = [];
+function updatePlanets() {
+  var ms = currentDate.getTime();
+  if (ms === lastPosMs) return false;
+  lastPosMs = ms;
+  var when = AE.MakeTime(currentDate);
+  for (var i = 0; i < PLANETS.length; i++) {
+    var p = PLANETS[i], v = helioEcl(p.name, when);
+    p.lon = lons[i] = lonDeg(v);
+    toScene(v, p.mesh.position);
+    p.aligned = false;
+  }
+  alignments = findAlignments(lons, ALIGN_TOLERANCE_DEG);
+  alignments.forEach(function (g) { g.members.forEach(function (k) { PLANETS[k].aligned = true; }); });
+  PLANETS.forEach(function (p) {
+    p.beam.visible = p.aligned;
+    if (p.aligned) {
+      var len = p.mesh.position.length();
+      p.beam.position.copy(p.mesh.position).multiplyScalar(0.5);
+      p.beam.scale.set(1, len, 1);
+      p.beam.quaternion.setFromUnitVectors(Y_AXIS, tmpV.copy(p.mesh.position).normalize());
+    }
+    p.label.classList.toggle('aligned', p.aligned);
+  });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Screen-space helpers: projection, picking, cursor -> orbital angle
+// ---------------------------------------------------------------------------
+var planetScale = 1, LABEL_H = 16;
+function measureLabels() { PLANETS.forEach(function (p) { p.labelW = p.label.offsetWidth || 60; }); }
+measureLabels();
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(measureLabels);
+function updateScreen() {
+  var camDist = camera.position.length();
+  planetScale = Math.min(1.9, Math.max(1, camDist / 80));        // keep planets visible when zoomed far out
+  sun.scale.setScalar(1 + (planetScale - 1) * 0.5);
+  var pxPerUnit = H / (2 * Math.tan(FOV * Math.PI / 360)), boxes = [];
+  for (var i = 0; i < PLANETS.length; i++) {
+    var p = PLANETS[i];
+    p.mesh.scale.setScalar(planetScale);
+    tmpV.copy(p.mesh.position).project(camera);
+    p.onScreen = tmpV.z > -1 && tmpV.z < 1;
+    p.sx = (tmpV.x + 1) / 2 * W; p.sy = (1 - tmpV.y) / 2 * H;
+    p.sr = p.size * planetScale * pxPerUnit / Math.max(1, camera.position.distanceTo(p.mesh.position));
+    p.label.style.display = p.onScreen ? '' : 'none';
+    if (!p.onScreen) continue;
+    // place the label under the planet, stepping down past any label already placed there
+    var lw = p.labelW || 60, lx = p.sx - lw / 2, ly = p.sy + p.sr + 5;
+    for (var pass = 0; pass < 6; pass++) {
+      var moved = false;
+      for (var b = 0; b < boxes.length; b++) {
+        if (lx < boxes[b].x + boxes[b].w + 4 && lx + lw + 4 > boxes[b].x && ly < boxes[b].y + LABEL_H && ly + LABEL_H > boxes[b].y) { ly = boxes[b].y + LABEL_H; moved = true; }
+      }
+      if (!moved) break;
+    }
+    boxes.push({ x: lx, y: ly, w: lw });
+    p.label.style.transform = 'translate(' + lx.toFixed(1) + 'px,' + ly.toFixed(1) + 'px)';
+  }
+}
+function pickPlanet(x, y, reach) {
+  var best = null, bestD = Infinity;
+  for (var i = 0; i < PLANETS.length; i++) {
+    var p = PLANETS[i]; if (!p.onScreen) continue;
+    var d = Math.hypot(p.sx - x, p.sy - y);
+    if (d < Math.max(reach, p.sr + 10) && d < bestD) { best = p; bestD = d; }
+  }
+  return best;
+}
+var raycaster = new THREE.Raycaster(), ndc = new THREE.Vector2();
+var eclipticPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3();
+function screenToLongitude(x, y) {
+  ndc.set(x / W * 2 - 1, -(y / H) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  if (!raycaster.ray.intersectPlane(eclipticPlane, hit)) return null;
+  var a = Math.atan2(-hit.z, hit.x) * 180 / Math.PI;       // theta = atan2(y, x) in ecliptic axes
+  return a < 0 ? a + 360 : a;
+}
+
+// ---------------------------------------------------------------------------
+// Planet dragging (shared by the pinch gesture and the mouse / touch fallback)
+// ---------------------------------------------------------------------------
+var drag = { planet: null, source: null, offset: 0, pointerId: -1 };
+var controls;   // OrbitControls, created after the handlers below so those run first
+function startDrag(p, source, x, y) {
+  var lon = screenToLongitude(x, y);
+  drag.planet = p; drag.source = source;
+  drag.offset = lon === null ? 0 : wrap180(p.lon - lon);   // keep the planet from jumping to the cursor
+  gestureRate = 0; wheelPending = 0;
+  if (controls) controls.enabled = false;
+}
+function dragTo(x, y) {
+  if (!drag.planet) return;
+  var lon = screenToLongitude(x, y);
+  if (lon === null) return;
+  setDateMs(solveDateForLongitude(drag.planet, lon + drag.offset, currentDate.getTime()));
+}
+function endDrag() {
+  drag.planet = null; drag.source = null; drag.pointerId = -1;
+  if (controls) controls.enabled = true;
+}
+
+var mouseHover = null;
+function localXY(e) { var r = app.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+canvas.addEventListener('pointerdown', function (e) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (drag.planet) return;
+  var q = localXY(e), p = pickPlanet(q.x, q.y, e.pointerType === 'mouse' ? 18 : 32);
+  if (!p) return;
+  startDrag(p, 'pointer', q.x, q.y);
+  drag.pointerId = e.pointerId;
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* capture is optional */ }
+}, true);
+canvas.addEventListener('pointermove', function (e) {
+  var q = localXY(e);
+  if (drag.source === 'pointer' && e.pointerId === drag.pointerId) { dragTo(q.x, q.y); return; }
+  if (e.pointerType === 'mouse') {
+    mouseHover = pickPlanet(q.x, q.y, 18);
+    canvas.style.cursor = mouseHover ? 'grab' : '';
+  }
+}, true);
+function pointerEnd(e) { if (drag.source === 'pointer' && e.pointerId === drag.pointerId) endDrag(); }
+canvas.addEventListener('pointerup', pointerEnd, true);
+canvas.addEventListener('pointercancel', pointerEnd, true);
+canvas.addEventListener('pointerleave', function (e) { if (e.pointerType === 'mouse') mouseHover = null; });
+
+// Wheel scrubs time. Ctrl + wheel (and trackpad pinch) is left to OrbitControls for zoom.
+var WHEEL_DAYS_PER_PX = 0.04;
+canvas.addEventListener('wheel', function (e) {
+  if (e.ctrlKey || e.metaKey) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  var unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+  var d = (Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX) * unit;
+  wheelPending += d * WHEEL_DAYS_PER_PX * (e.shiftKey ? 10 : 1);
+}, { passive: false, capture: true });
+
+controls = new THREE.OrbitControls(camera, canvas);
+controls.enableDamping = true; controls.dampingFactor = 0.08;
+controls.enablePan = false; controls.rotateSpeed = 0.6; controls.zoomSpeed = 0.8;
+controls.minDistance = 14; controls.maxDistance = 480;
+
+function resize() {
+  W = app.clientWidth || 1; H = app.clientHeight || 1;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(W, H, false);
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+  ribbonDirty = true;
+}
+var ribbonDirty = true;
+window.addEventListener('resize', resize);
+resize();
+(function () {   // frame Saturn's orbit at any aspect ratio
+  var dist = Math.min(300, Math.max(80, 36 / (Math.tan(FOV * Math.PI / 360) * camera.aspect)));
+  camera.position.set(0, 0.62, 0.78).normalize().multiplyScalar(dist);
+  camera.lookAt(0, 0, 0);
+})();
+
+// ---------------------------------------------------------------------------
+// HUD
+// ---------------------------------------------------------------------------
+var elDate = $('date'), elRate = $('rate'), elAlign = $('alignList'), elGesture = $('gesture'), elToasts = $('toasts');
+var elReticle = $('reticle'), elCursor = $('cursor');
+var coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+var HINT_POINTER = coarse
+  ? 'Drag a planet along its orbit. Drag the ribbon to scrub time. Drag space to turn the view, pinch to zoom.'
+  : 'Drag a planet along its orbit. Wheel scrubs time (Shift = 10x). Drag space to turn the view, Ctrl + wheel to zoom.';
+var HINT_HAND = coarse
+  ? 'Tap Start tracking, then aim with an open hand. Close it on a planet to grab it, or on empty space and move sideways to run time.'
+  : 'Press T to start or stop hand tracking. Move your open hand to aim; the ring follows your palm. Close your hand, or pinch, on a planet to grab it, move to drag it, open to let go. Close it on empty space and move right or left to run time. F flips left and right.';
+var START_HOW = coarse ? 'tap Start tracking' : 'press T to start tracking';      // phones have no T key
+$('hint').textContent = HINT_POINTER;
+
+function setText(el, s) { if (el.textContent !== s) el.textContent = s; }
+function isoDate(d) { return d.toISOString().slice(0, 10); }
+function fmtRate(v) {
+  var a = Math.abs(v);
+  if (a < 0.05) return '0 days/s';
+  return (v > 0 ? '+' : '−') + (a < 10 ? a.toFixed(1).replace(/\.0$/, '') : String(Math.round(a))) + ' days/s';
+}
+function groupNames(g) { return g.members.map(function (k) { return PLANETS[k].name; }); }
+
+var alignKey = '', activeMasks = {}, lastToastAt = {}, lastToastTime = 0;
+function updateAlignmentHud(nowMs) {
+  var key = alignments.map(function (g) { return g.mask + ':' + g.spread.toFixed(1); }).join('|');
+  if (key !== alignKey) {
+    alignKey = key;
+    while (elAlign.firstChild) elAlign.removeChild(elAlign.firstChild);
+    if (!alignments.length) {
+      var none = document.createElement('li'); none.className = 'none'; none.textContent = 'None within ' + ALIGN_TOLERANCE_DEG + '°';
+      elAlign.appendChild(none);
+    }
+    alignments.forEach(function (g) {
+      var li = document.createElement('li'), sm = document.createElement('small');
+      li.textContent = groupNames(g).join(' · ');
+      sm.textContent = g.spread.toFixed(1) + '° spread, ' + (g.sameSide ? 'same side of the Sun' : 'both sides of the Sun');
+      li.appendChild(sm); elAlign.appendChild(li);
+    });
+  }
+  // notify once when a group forms; a per-group cooldown stops flicker at the threshold
+  var now = {};
+  alignments.forEach(function (g) {
+    now[g.mask] = true;
+    if (!activeMasks[g.mask] && nowMs - (lastToastAt[g.mask] || -1e9) > 3000 && nowMs - lastToastTime > 600) {
+      lastToastAt[g.mask] = nowMs; lastToastTime = nowMs;
+      toast(isoDate(currentDate) + ' · ' + groupNames(g).join(', '));
+    }
+  });
+  activeMasks = now;
+}
+function toast(text) {
+  var el = document.createElement('div'), b = document.createElement('b');
+  el.className = 'toast panel'; b.textContent = 'Alignment';
+  el.appendChild(b); el.appendChild(document.createTextNode(text));
+  elToasts.appendChild(el);
+  while (elToasts.children.length > 3) elToasts.removeChild(elToasts.firstChild);
+  setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 4700);
+}
+
+// ---------------------------------------------------------------------------
+// Time bar: rate buttons, keyboard, draggable ribbon
+// ---------------------------------------------------------------------------
+var PAUSE_PATH = 'M3 2h4v12H3zM9 2h4v12H9z', PLAY_PATH = 'M3 2v12l11-6z';
+function syncPlayButton() {
+  $('playIcon').setAttribute('d', playing ? PAUSE_PATH : PLAY_PATH);
+  $('btnPlay').setAttribute('aria-label', playing ? 'Pause time' : 'Run time');
+}
+function stepRate(dir) { rateIndex = Math.min(RATE_LADDER.length - 1, Math.max(0, rateIndex + dir)); playing = true; syncPlayButton(); }
+$('btnSlower').addEventListener('click', function () { stepRate(-1); });
+$('btnFaster').addEventListener('click', function () { stepRate(1); });
+$('btnPlay').addEventListener('click', function () { playing = !playing; syncPlayButton(); });
+$('btnToday').addEventListener('click', function () { setDateMs(Date.now()); gestureRate = 0; wheelPending = 0; });
+syncPlayButton();
+
+window.addEventListener('keydown', function (e) {
+  var onButton = e.target && e.target.tagName === 'BUTTON';      // Space on a focused button presses that button
+  if (e.key === ' ') { if (onButton) return; playing = !playing; syncPlayButton(); e.preventDefault(); }
+  else if (e.key === 'Escape') setTracking(false);
+  else if (camOn && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 't' || e.key === 'T')) setTracking(!hand.armed);
+  else if (camOn && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'f' || e.key === 'F')) setMirror(!camMirror, true);
+  else if (e.key === 'ArrowRight') { setDateMs(currentDate.getTime() + (e.shiftKey ? 30 : 1) * DAY_MS); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { setDateMs(currentDate.getTime() - (e.shiftKey ? 30 : 1) * DAY_MS); e.preventDefault(); }
+});
+
+var ribbon = $('ribbon'), rctx = ribbon.getContext('2d'), RIBBON_PX_PER_DAY = 0.5;
+var ribbonDrag = { id: -1, x: 0 }, ribbonMs = NaN;
+ribbon.addEventListener('pointerdown', function (e) {
+  ribbonDrag.id = e.pointerId; ribbonDrag.x = e.clientX; gestureRate = 0; wheelPending = 0;
+  try { ribbon.setPointerCapture(e.pointerId); } catch (err) { /* capture is optional */ }
+});
+ribbon.addEventListener('pointermove', function (e) {
+  if (e.pointerId !== ribbonDrag.id) return;
+  setDateMs(currentDate.getTime() - (e.clientX - ribbonDrag.x) / RIBBON_PX_PER_DAY * DAY_MS);   // the ribbon follows the finger
+  ribbonDrag.x = e.clientX;
+});
+function ribbonEnd(e) { if (e.pointerId === ribbonDrag.id) ribbonDrag.id = -1; }
+ribbon.addEventListener('pointerup', ribbonEnd);
+ribbon.addEventListener('pointercancel', ribbonEnd);
+
+function drawRibbon() {
+  var ms = currentDate.getTime();
+  if (ms === ribbonMs && !ribbonDirty) return;
+  var w = ribbon.clientWidth, h = ribbon.clientHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (!w || !h) return;
+  if (ribbonDirty || ribbon.width !== Math.round(w * dpr)) { ribbon.width = Math.round(w * dpr); ribbon.height = Math.round(h * dpr); }
+  ribbonMs = ms; ribbonDirty = false;
+  rctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  rctx.clearRect(0, 0, w, h);
+  var half = w / 2, start = new Date(ms - half / RIBBON_PX_PER_DAY * DAY_MS);
+  var y = start.getUTCFullYear(), m = start.getUTCMonth();
+  rctx.font = '500 11px "IBM Plex Mono", ui-monospace, monospace'; rctx.textBaseline = 'top';
+  for (var guard = 0; guard < 400; guard++) {
+    var x = half + (Date.UTC(y, m, 1) - ms) / DAY_MS * RIBBON_PX_PER_DAY;
+    if (x > w) break;
+    if (x >= 0) {
+      var major = m === 0;
+      rctx.fillStyle = major ? 'rgba(231,237,246,0.75)' : 'rgba(143,156,179,0.5)';
+      rctx.fillRect(Math.round(x), major ? h - 18 : h - 9, 1, major ? 18 : 9);
+      if (major) rctx.fillText(String(y), Math.round(x) + 4, 5);
+    }
+    if (++m > 11) { m = 0; y++; }
+  }
+  rctx.fillStyle = '#ffb54a';
+  rctx.fillRect(Math.round(half) - 1, 0, 2, h);
+  ribbon.setAttribute('aria-valuetext', isoDate(currentDate));
+}
+
+// ---------------------------------------------------------------------------
+// Webcam hand gestures (MediaPipe Hands). Scripts load only on request.
+// ---------------------------------------------------------------------------
+var MP = {
+  hands:       { src: 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js', sri: 'sha384-oHwoZ9HyKv5ark5VOH+XWdbNfmhYtptAOBuV8plz6mAfXvTA6d8fULuYllWouEK2' },
+  handsBase:   'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'
+};
+var HAND_LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+var GRAB_CURL_ON = 0.62, GRAB_CURL_OFF = 0.78;   // finger straightness (1 = straight): below ON the hand counts as closed, above OFF as open
+var PINCH_ON = 0.28, PINCH_OFF = 0.42;     // thumb-tip to index-tip distance, as a fraction of palm length
+var GRAB_ON_FRAMES = 2, GRAB_OFF_FRAMES = 3;     // camera frames in a row before the grab state flips
+var LOST_GRACE_MS = 400;                   // a tracking dropout shorter than this keeps the current grab
+var MIN_HAND_SCORE = 0.8;                  // MediaPipe handedness score below this is treated as no hand
+var SCRUB_DEADZONE = 0.04;                 // screen widths from where a time grab started
+var HOVER_LATCH_MS = 600;                  // a planet stays the grab target this long after the palm drifts off it
+var HAND_DRAW_PX = 64;                     // palm length of the hand drawn in the scene
+function handReach() { return Math.max(64, 0.06 * Math.min(W, H)); }   // how close the palm must be to a planet, in pixels
+
+var video = $('video'), camOverlay = $('camOverlay'), octx = camOverlay.getContext('2d');
+var camBtn = $('camBtn'), camNote = $('camNote');
+var camSelect = $('camSelect');
+var camOn = false, camBusy = false, mpHands = null, sending = false;
+var camStream = null, camDeviceId = '', frameLoopOn = false;
+var trackBtn = $('trackBtn');
+var camMirror = true;                      // false when the camera already hands the browser a mirrored picture
+var hand = { present: false, armed: false, grabbing: false, wasGrabbing: false, grabMode: 'fist', timeGrab: false, anchorNx: 0,
+  openness: 1, ratio: 1, flipCount: 0, nx: 0.5, ny: 0.5, x: 0, y: 0, t: 0, fresh: true, rel: null,
+  hover: null, hoverT: 0, target: null, ready: false };
+
+function camMessage(text, isError) { camNote.textContent = text; camNote.classList.toggle('err', !!isError); }
+function loadScript(lib) {
+  return new Promise(function (resolve, reject) {
+    var s = document.createElement('script');
+    s.src = lib.src; s.integrity = lib.sri; s.crossOrigin = 'anonymous';
+    s.onload = resolve;
+    s.onerror = function () { reject(new Error('load')); };
+    document.head.appendChild(s);
+  });
+}
+function cameraPermitted() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
+  try {
+    var pol = document.permissionsPolicy || document.featurePolicy;
+    if (pol && pol.allowsFeature && !pol.allowsFeature('camera')) return false;
+  } catch (err) { /* API not available; find out when the viewer asks */ }
+  return true;
+}
+var CAM_BLOCKED = 'Hand control needs the camera, which this view blocks. Open the page in its own tab over https or localhost.';
+if (!cameraPermitted()) { camBtn.hidden = true; camMessage(CAM_BLOCKED, false); }
+
+function stopStream(stream) { if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); }
+function readPref(key) { try { return localStorage.getItem(key); } catch (err) { return null; } }       // storage is optional
+function writePref(key, value) { try { localStorage.setItem(key, value); } catch (err) { /* storage is optional */ } }
+
+// Camera capture is handled here, not by MediaPipe's camera_utils helper: that helper cannot
+// open a chosen camera, which is what picking an iPhone (Continuity Camera) or a phone's
+// front or back camera needs.
+function openCamera(deviceId) {
+  var want = { width: { ideal: 640 }, height: { ideal: 480 } };
+  if (deviceId) want.deviceId = { exact: deviceId }; else want.facingMode = 'user';
+  return navigator.mediaDevices.getUserMedia({ video: want, audio: false }).catch(function (err) {
+    // the remembered camera is unplugged or out of range: fall back to the default one
+    if (deviceId && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) return openCamera(null);
+    throw err;
+  });
+}
+function attachStream(stream) {
+  stopStream(camStream);
+  camStream = stream;
+  var track = stream.getVideoTracks()[0];
+  var info = track && track.getSettings ? track.getSettings() : {};
+  camDeviceId = info.deviceId || '';
+  if (track) track.addEventListener('ended', function () {
+    if (camOn && camStream === stream) disableCamera('The camera disconnected. Turn hand control on again to pick another one.', true);
+  });
+  // Left-right flip is remembered per camera. A rear-facing phone camera starts unflipped.
+  var saved = readPref('orrery.camMirror.' + (camDeviceId || 'default'));
+  setMirror(saved !== null ? saved === '1' : info.facingMode !== 'environment', false);
+  resetHand();
+  video.srcObject = stream;
+  var started = video.play();
+  return started && started.catch ? started.catch(function () { /* a newer play() call replaced this one */ }) : null;
+}
+function refreshCameraList() {
+  if (!navigator.mediaDevices.enumerateDevices) return Promise.resolve();
+  return navigator.mediaDevices.enumerateDevices().then(function (devices) {
+    var cams = devices.filter(function (d) { return d.kind === 'videoinput'; });
+    while (camSelect.firstChild) camSelect.removeChild(camSelect.firstChild);
+    cams.forEach(function (d, i) {
+      var opt = document.createElement('option');
+      opt.value = d.deviceId; opt.textContent = d.label || 'Camera ' + (i + 1);
+      camSelect.appendChild(opt);
+    });
+    if (camDeviceId) camSelect.value = camDeviceId;
+    camSelect.hidden = cams.length < 2;                // nothing to choose with a single camera
+  }).catch(function () { camSelect.hidden = true; });
+}
+function switchCamera(deviceId) {
+  if (!camOn || camBusy || deviceId === camDeviceId) return;
+  var previous = camDeviceId;
+  camBusy = true; camSelect.disabled = true; camIssue('');
+  stopStream(camStream); camStream = null;             // a phone can only run one camera at a time
+  openCamera(deviceId)
+    .then(function (stream) { writePref('orrery.camDevice', deviceId); return attachStream(stream); })
+    .catch(function (err) {
+      console.error(err);
+      camIssue('That camera could not be opened. Staying on the previous one.');
+      return openCamera(previous).then(attachStream);
+    })
+    .catch(function (err) { console.error(err); disableCamera('The camera could not be reopened. Turn hand control on again.', true); })
+    .then(function () { camBusy = false; camSelect.disabled = false; return refreshCameraList(); });
+}
+function camIssue(text) { var el = $('camIssue'); el.textContent = text; el.hidden = !text; }
+
+// Feed each new camera frame to MediaPipe, one at a time
+function startFrameLoop() {
+  if (frameLoopOn) return;
+  frameLoopOn = true;
+  var lastTime = -1;
+  (function tick() {
+    if (!camOn) { frameLoopOn = false; return; }
+    if (!sending && video.readyState >= 2 && video.currentTime !== lastTime) {
+      lastTime = video.currentTime; sending = true;
+      mpHands.send({ image: video }).then(function () { sending = false; }, function (err) {
+        sending = false; console.error(err);
+        disableCamera('Hand tracking stopped: the MediaPipe model could not run. Check the network connection and try again.', true);
+      });
+    }
+    requestAnimationFrame(tick);
+  })();
+}
+video.addEventListener('loadedmetadata', fitCamFrame);
+video.addEventListener('resize', fitCamFrame);
+function fitCamFrame() {                               // match the thumbnail to the camera's shape (4:3, 16:9, portrait...)
+  if (!video.videoWidth) return;
+  $('camFrame').style.aspectRatio = video.videoWidth + ' / ' + video.videoHeight;
+  camOverlay.width = 320; camOverlay.height = Math.round(320 * video.videoHeight / video.videoWidth);
+}
+
+function enableCamera() {
+  if (camOn || camBusy) return;
+  camBusy = true; camBtn.disabled = true;
+  camMessage('Waiting for camera permission…', false);
+  var pending = null;
+  openCamera(readPref('orrery.camDevice'))
+    .then(function (stream) {
+      pending = stream;
+      camMessage('Loading hand tracking…', false);
+      return window.Hands ? null : loadScript(MP.hands);
+    })
+    .then(function () {
+      if (!mpHands) {
+        mpHands = new window.Hands({ locateFile: function (f) { return MP.handsBase + f; } });
+        mpHands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.75, minTrackingConfidence: 0.7 });
+        mpHands.onResults(onHandResults);
+      }
+      camOn = true;
+      var stream = pending; pending = null;
+      return attachStream(stream);
+    })
+    .then(function () {
+      camBusy = false; camBtn.disabled = false;
+      $('camOff').hidden = true; $('camView').hidden = false;
+      $('hint').textContent = HINT_HAND;
+      camIssue(''); setTracking(false);
+      startFrameLoop();
+      return refreshCameraList();
+    })
+    .catch(function (err) {
+      stopStream(pending); stopStream(camStream); camStream = null;
+      camOn = false; camBusy = false; camBtn.disabled = false;
+      var name = err && err.name;
+      if (name === 'NotAllowedError' || name === 'SecurityError') camMessage('Camera permission was refused. Allow the camera for this page in the browser, then try again. Mouse and touch controls still work.', true);
+      else if (name === 'NotFoundError' || name === 'OverconstrainedError') camMessage('No camera was found on this device. Mouse and touch controls still work.', true);
+      else if (name === 'NotReadableError') camMessage('The camera is in use by another app. Close that app, then try again.', true);
+      else if (err && err.message === 'load') camMessage('The hand-tracking library did not load. Check the network connection, then try again.', true);
+      else { console.error(err); camMessage('Hand control could not start. Mouse and touch controls still work.', true); }
+    });
+}
+function disableCamera(message, isError) {
+  camOn = false;
+  stopStream(camStream); camStream = null; video.srcObject = null;
+  resetHand(); setTracking(false);
+  octx.clearRect(0, 0, camOverlay.width, camOverlay.height);
+  $('camView').hidden = true; $('camOff').hidden = false;
+  $('hint').textContent = HINT_POINTER;
+  camMessage(message || 'Camera off. Video is processed in this browser and is not uploaded.', isError);
+}
+camBtn.addEventListener('click', enableCamera);
+$('camStop').addEventListener('click', function () { disableCamera(); });
+camSelect.addEventListener('change', function () { switchCamera(camSelect.value); camSelect.blur(); });
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+  navigator.mediaDevices.addEventListener('devicechange', function () { if (camOn) refreshCameraList(); });   // e.g. an iPhone coming into range
+}
+
+// A One Euro filter: heavy smoothing while the hand is still (kills jitter), light smoothing
+// while it moves fast (keeps lag low).
+function OneEuro(minCutoffHz, beta) { this.minCutoff = minCutoffHz; this.beta = beta; this.reset(); }
+OneEuro.prototype.reset = function () { this.raw = null; this.out = 0; this.rate = 0; };
+OneEuro.prototype.filter = function (v, dt) {
+  if (this.raw === null) { this.raw = this.out = v; this.rate = 0; return v; }
+  function alpha(cutoffHz) { return 1 / (1 + 1 / (2 * Math.PI * cutoffHz * dt)); }
+  this.rate += ((v - this.raw) / dt - this.rate) * alpha(1);
+  this.raw = v;
+  this.out += (v - this.out) * alpha(this.minCutoff + this.beta * Math.abs(this.rate));
+  return this.out;
+};
+var filterX = new OneEuro(0.8, 5), filterY = new OneEuro(0.8, 5);
+
+function resetHand() {
+  hand.present = false; hand.grabbing = false; hand.wasGrabbing = false; hand.timeGrab = false;
+  hand.flipCount = 0; hand.fresh = true; hand.rel = null; hand.hover = null; hand.ready = false;
+}
+
+// Tracking is switched on and off by hand-free controls only (the T key or the button),
+// so no hand pose is reserved as a start signal.
+function setTracking(on) {
+  if (!camOn) on = false;
+  hand.armed = on;
+  if (on) {
+    hand.ready = false;                             // a hand that is already closed must open before it can grab
+    if (playing) { playing = false; syncPlayButton(); }   // hold the planets still so they can be grabbed
+  } else {
+    if (drag.source === 'hand') endDrag();
+    hand.timeGrab = false; gestureRate = 0;
+  }
+  trackBtn.textContent = (on ? 'Stop tracking' : 'Start tracking') + (coarse ? '' : ' (T)');
+  trackBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  trackBtn.classList.toggle('on', on);
+}
+function setMirror(on, remember) {
+  camMirror = on;
+  $('camFrame').classList.toggle('nomirror', !on);
+  if (remember) writePref('orrery.camMirror.' + (camDeviceId || 'default'), on ? '1' : '0');
+  hand.fresh = true;
+}
+trackBtn.addEventListener('click', function () { setTracking(!hand.armed); trackBtn.blur(); });
+$('flipBtn').addEventListener('click', function () { setMirror(!camMirror, true); this.blur(); });
+
+var PALM_POINTS = [0, 5, 9, 13, 17];                 // wrist and the four knuckles
+var FINGERS = [[5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+
+// Runs once per camera frame. It only records what the hand is doing; applyHand() acts on it.
+function onHandResults(results) {
+  if (!camOn) return;
+  var now = performance.now();
+  var lm = results.multiHandLandmarks && results.multiHandLandmarks[0];
+  var info = results.multiHandedness && results.multiHandedness[0];
+  if (lm && info && typeof info.score === 'number' && info.score < MIN_HAND_SCORE) lm = null;   // ignore weak detections
+  drawCamOverlay(lm);
+  if (!lm) return;                                    // applyHand() times the dropout
+
+  var aspect = (video.videoWidth / video.videoHeight) || 4 / 3;
+  function dist(a, b) { return Math.hypot((lm[a].x - lm[b].x) * aspect, lm[a].y - lm[b].y); }
+  var palm = dist(0, 9) || 1e-6;
+
+  // How open the hand is: each finger's knuckle-to-tip distance over its own length.
+  // A straight finger scores about 1, a curled one about 0.3.
+  var openness = 0;
+  FINGERS.forEach(function (f) {
+    openness += dist(f[0], f[3]) / ((dist(f[0], f[1]) + dist(f[1], f[2]) + dist(f[2], f[3])) || 1e-6);
+  });
+  openness /= 4;
+  var ratio = dist(4, 8) / palm;                      // THUMB_TIP to INDEX_FINGER_TIP, in palm lengths
+
+  // Grab = hand closed (fist) or thumb and index pinched. Separate on/off thresholds plus a
+  // frame count, so one noisy frame can neither start nor drop a grab.
+  var want;
+  if (!hand.grabbing) want = openness < GRAB_CURL_ON || ratio < PINCH_ON;
+  else if (hand.grabMode === 'pinch') want = ratio < PINCH_OFF || openness < GRAB_CURL_ON;
+  else want = openness < GRAB_CURL_OFF;
+  if (want !== hand.grabbing) {
+    if (++hand.flipCount >= (want ? GRAB_ON_FRAMES : GRAB_OFF_FRAMES)) {
+      hand.grabbing = want; hand.flipCount = 0;
+      if (want) hand.grabMode = openness < GRAB_CURL_ON ? 'fist' : 'pinch';
+    }
+  } else hand.flipCount = 0;
+  hand.openness = openness; hand.ratio = ratio;
+
+  // Cursor: the centre of the palm. Unlike a fingertip it stays put while the fingers close,
+  // so the grab happens where the hand was aiming. The middle 80% of the camera image maps
+  // to the full screen so the edges are reachable.
+  var cx = 0, cy = 0;
+  PALM_POINTS.forEach(function (i) { cx += lm[i].x; cy += lm[i].y; });
+  cx /= PALM_POINTS.length; cy /= PALM_POINTS.length;
+  var side = camMirror ? -1 : 1;                      // mirror: moving your hand right moves the cursor right
+  var nx = Math.min(1, Math.max(0, ((camMirror ? 1 - cx : cx) - 0.1) / 0.8));
+  var ny = Math.min(1, Math.max(0, (cy - 0.1) / 0.8));
+  var dt = Math.min(0.2, Math.max(0.001, (now - hand.t) / 1000));
+  var fresh = hand.fresh;
+  if (fresh) { filterX.reset(); filterY.reset(); hand.fresh = false; }
+  hand.nx = filterX.filter(nx, dt); hand.ny = filterY.filter(ny, dt);
+
+  // Skeleton for the on-screen hand: each landmark's offset from the palm centre in palm
+  // lengths, lightly smoothed. Drawn at a fixed size whatever the distance from the camera.
+  var k = fresh || !hand.rel ? 1 : 1 - Math.exp(-dt / 0.07);
+  if (!hand.rel) hand.rel = lm.map(function () { return [0, 0]; });
+  for (var i = 0; i < lm.length; i++) {
+    hand.rel[i][0] += ((lm[i].x - cx) * aspect * side / palm - hand.rel[i][0]) * k;
+    hand.rel[i][1] += ((lm[i].y - cy) / palm - hand.rel[i][1]) * k;
+  }
+  hand.present = true; hand.t = now;
+}
+function drawCamOverlay(lm) {
+  var w = camOverlay.width, h = camOverlay.height;
+  octx.clearRect(0, 0, w, h);
+  if (!lm) return;
+  octx.strokeStyle = hand.grabbing ? 'rgba(255,181,74,0.9)' : 'rgba(134,236,255,0.8)'; octx.lineWidth = 2;
+  octx.beginPath();
+  HAND_LINKS.forEach(function (l) { octx.moveTo(lm[l[0]].x * w, lm[l[0]].y * h); octx.lineTo(lm[l[1]].x * w, lm[l[1]].y * h); });
+  octx.stroke();
+}
+
+// Apply the current hand state once per rendered frame
+function applyHand(dt, nowMs) {
+  if (hand.present && nowMs - hand.t > LOST_GRACE_MS) resetHand();   // short dropouts keep the current grab
+  var active = hand.present && hand.armed, scrubbing = false;
+  if (hand.present) { hand.x = hand.nx * W; hand.y = hand.ny * H; }
+  hand.target = null;
+
+  if (active) {
+    // The grab target is the planet under the palm, or the one it was on a moment ago, so
+    // drifting off it while the fingers close still grabs it.
+    var under = drag.planet ? null : pickPlanet(hand.x, hand.y, handReach());
+    if (under && !hand.grabbing) { hand.hover = under; hand.hoverT = nowMs; }
+    hand.target = under || (hand.hover && nowMs - hand.hoverT < HOVER_LATCH_MS ? hand.hover : null);
+    // A grab can only start from a hand that has been seen open, so a fist coming into view grabs nothing
+    if (!hand.grabbing && hand.openness > GRAB_CURL_OFF && hand.ratio > PINCH_OFF) hand.ready = true;
+    if (hand.grabbing && !hand.wasGrabbing && !drag.planet && hand.ready) {
+      if (hand.target) startDrag(hand.target, 'hand', hand.x, hand.y);          // closed on a planet: grab it
+      else { hand.timeGrab = true; hand.anchorNx = hand.nx; }                   // closed on empty space: grab time
+      hand.hover = null;
+    }
+    if (!hand.grabbing) { if (drag.source === 'hand') endDrag(); hand.timeGrab = false; }
+    if (drag.source === 'hand') dragTo(hand.x, hand.y);
+    else if (hand.timeGrab && !drag.planet) {
+      // Distance from where the hand closed sets the speed: right = forward, left = back
+      var off = hand.nx - hand.anchorNx, over = Math.abs(off) - SCRUB_DEADZONE;
+      var target = over > 0 ? (off > 0 ? 1 : -1) * (over * 80 + over * over * 1200) : 0;
+      gestureRate += (target - gestureRate) * (1 - Math.exp(-dt / 0.12));
+      scrubbing = true;
+    }
+  } else {
+    if (drag.source === 'hand') endDrag();
+    hand.timeGrab = false;
+  }
+  if (!scrubbing) {                                                // opening the hand stops time scrubbing
+    gestureRate *= Math.exp(-dt / 0.18);
+    if (Math.abs(gestureRate) < 1) gestureRate = 0;
+  }
+  hand.wasGrabbing = active && hand.grabbing;
+
+  elCursor.hidden = !active;
+  if (active) {
+    elCursor.style.transform = 'translate(' + hand.x.toFixed(1) + 'px,' + hand.y.toFixed(1) + 'px)';
+    elCursor.classList.toggle('grab', hand.grabbing);
+  }
+  drawHandLayer();
+}
+
+// The viewer's hand, drawn in the scene around the cursor: dim in standby, cyan while
+// tracking, amber while closed.
+var handLayer = $('handLayer'), hctx = handLayer.getContext('2d');
+function drawHandLayer() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2), cw = Math.round(W * dpr), ch = Math.round(H * dpr);
+  if (handLayer.width !== cw || handLayer.height !== ch) { handLayer.width = cw; handLayer.height = ch; }
+  hctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  hctx.clearRect(0, 0, W, H);
+  if (!camOn || !hand.present || !hand.rel) return;
+  var pts = hand.rel.map(function (r) { return [hand.x + r[0] * HAND_DRAW_PX, hand.y + r[1] * HAND_DRAW_PX]; });
+  var armed = hand.armed, color = armed && hand.grabbing ? '#ffb54a' : '#86ecff';
+  hctx.lineCap = 'round'; hctx.lineJoin = 'round';
+  hctx.globalAlpha = armed ? 0.8 : 0.3;
+  hctx.strokeStyle = color; hctx.lineWidth = 2;
+  hctx.beginPath();
+  HAND_LINKS.forEach(function (l) { hctx.moveTo(pts[l[0]][0], pts[l[0]][1]); hctx.lineTo(pts[l[1]][0], pts[l[1]][1]); });
+  hctx.stroke();
+  hctx.fillStyle = armed && hand.grabbing ? '#ffb54a' : '#e7edf6';
+  [4, 8, 12, 16, 20].forEach(function (i) { hctx.beginPath(); hctx.arc(pts[i][0], pts[i][1], 3, 0, Math.PI * 2); hctx.fill(); });
+
+  hctx.font = '600 13px "Saira Condensed", "Arial Narrow", sans-serif'; hctx.textAlign = 'center'; hctx.textBaseline = 'middle';
+  if (!armed) {
+    hctx.globalAlpha = 0.85; hctx.fillStyle = '#e7edf6';
+    hctx.fillText(START_HOW.toUpperCase(), hand.x, hand.y + HAND_DRAW_PX * 1.7);
+  } else if (hand.timeGrab) {
+    // Time grab: a tick where the hand closed, and a bar out to the hand
+    var ax = hand.anchorNx * W;
+    hctx.globalAlpha = 0.95; hctx.strokeStyle = '#ffb54a'; hctx.lineWidth = 2;
+    hctx.beginPath(); hctx.moveTo(ax, hand.y - 14); hctx.lineTo(ax, hand.y + 14); hctx.moveTo(ax, hand.y); hctx.lineTo(hand.x, hand.y); hctx.stroke();
+    hctx.fillStyle = '#ffb54a';
+    hctx.fillText(fmtRate(gestureRate).toUpperCase(), hand.x, hand.y - HAND_DRAW_PX * 1.7);
+  }
+  hctx.globalAlpha = 1;
+}
+function gestureStatus() {
+  if (!camOn) return 'Camera off | Mouse and touch controls';
+  if (!hand.armed) return (hand.present ? 'Hand Detected' : 'Camera on') + ' | Standby: ' + START_HOW;
+  if (!hand.present) return 'Tracking on | No hand in view';
+  var pose = drag.source === 'hand' ? 'Grabbing ' + drag.planet.name
+           : hand.timeGrab ? 'Grabbing time' : hand.grabbing ? 'Hand closed' : 'Hand open';
+  return 'Hand Detected | ' + pose + ' | Scrubbing Speed: ' + fmtRate(shownRate);
+}
+
+// ---------------------------------------------------------------------------
+// Frame loop
+// ---------------------------------------------------------------------------
+var clock = new THREE.Clock(), hotPlanet = null, prevFrameMs = currentDate.getTime();
+function frame() {
+  requestAnimationFrame(frame);
+  var dt = Math.min(clock.getDelta(), 0.1), nowMs = performance.now();
+  var beforeMs = currentDate.getTime();
+
+  applyHand(dt, nowMs);
+  if (!drag.planet && ribbonDrag.id === -1) {
+    var days = ((playing ? RATE_LADDER[rateIndex] : 0) + gestureRate) * dt;
+    if (wheelPending) {
+      var part = wheelPending * (1 - Math.exp(-dt / 0.12));
+      if (Math.abs(wheelPending) < 0.02) part = wheelPending;
+      wheelPending -= part; days += part;
+    }
+    if (days) setDateMs(beforeMs + days * DAY_MS);
+  }
+
+  updatePlanets();
+  controls.update();
+  updateScreen();
+
+  // Pulse the beams and the Sun's corona
+  var pulse = 0.5 + 0.5 * Math.sin(nowMs / 260);
+  beamGlowMat.opacity = reduceMotion ? 0.3 : 0.2 + 0.16 * pulse;
+  var s = reduceMotion ? 15 : 15 + 0.5 * Math.sin(nowMs / 900);
+  sunGlow.scale.set(s, s, 1);
+
+  // HUD
+  // measured from frame to frame, so drags handled between frames are included
+  var instRate = dt > 0 ? (currentDate.getTime() - prevFrameMs) / DAY_MS / dt : 0;
+  prevFrameMs = currentDate.getTime();
+  shownRate += (instRate - shownRate) * (1 - Math.exp(-dt / 0.25));
+  setText(elDate, isoDate(currentDate));
+  setText(elRate, drag.planet ? 'Dragging ' + drag.planet.name + ' | ' + fmtRate(shownRate) : fmtRate(shownRate));
+  setText(elGesture, gestureStatus());
+  updateAlignmentHud(nowMs);
+  drawRibbon();
+
+  // Reticle on the grabbed or hovered planet
+  hotPlanet = drag.planet || (hand.present && hand.armed ? hand.target : mouseHover);
+  for (var i = 0; i < PLANETS.length; i++) PLANETS[i].label.classList.toggle('hot', PLANETS[i] === hotPlanet);
+  if (hotPlanet && hotPlanet.onScreen) {
+    var r = hotPlanet.sr + 8;
+    elReticle.hidden = false;
+    elReticle.style.width = elReticle.style.height = (r * 2).toFixed(1) + 'px';
+    elReticle.style.transform = 'translate(' + (hotPlanet.sx - r).toFixed(1) + 'px,' + (hotPlanet.sy - r).toFixed(1) + 'px)';
+    elReticle.classList.toggle('grab', !!drag.planet);
+  } else elReticle.hidden = true;
+
+  renderer.render(scene, camera);
+}
+frame();
+})();
+</script>
+</body>
+</html>

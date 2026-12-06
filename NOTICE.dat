@@ -1,0 +1,15 @@
+Planetary Alignment Orrery
+Copyright 2026 Brandon Crabtree
+https://github.com/bcrabs
+
+This project is licensed under the Apache License, Version 2.0 (see LICENSE).
+If you redistribute it, or a work based on it, keep this NOTICE file with it.
+
+Third-party software
+--------------------
+The page loads these libraries from a CDN at run time. Their code is not
+included in this repository.
+
+  three.js 0.128.0 and its OrbitControls example    MIT License
+  Astronomy Engine 2.1.19                           MIT License
+  MediaPipe Hands 0.4.1675469240                    Apache License 2.0
