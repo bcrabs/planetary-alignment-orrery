@@ -16,6 +16,10 @@ A 3D solar system you can run through time with your hands. Grab a planet, drag 
 - Tracks one hand through your webcam, so you can do all of that without touching anything
 - Falls back to mouse and touch when there is no camera
 
+## Why I built this
+
+My daughter is fascinated by astronomy and space. One day she asked me how the planets were lined up when she was born, and I wanted to show her instead of just telling her. My first plan, a long time ago, was to build it around a Kinect because of its sensor. But I was never great with graphics or animation, so the idea got tabled. With the tools around today, it finally came together, and I think people could do some really cool things with it. So take it, use it, change it. I'd love to see where it goes.
+
 ## Run it
 
 It is one HTML file with no build step.
